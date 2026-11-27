@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Generator Tautan Undangan</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:Georgia,serif;margin:0;padding:20px;background:#fffaf3;color:#333;max-width:860px;margin-left:auto;margin-right:auto}
+  h1{font-size:20px;margin:0 0 14px}
+  h2{font-size:17px;margin:0}
+  .card{background:#fff;border:1px solid #eadfc9;border-radius:14px;padding:16px;margin-bottom:16px}
+  label{display:block;font-size:13px;margin:10px 0 4px}
+  input,select{width:100%;padding:10px 12px;border:1px solid #d8cbb5;border-radius:10px;font-size:16px;font-family:inherit;background:#fff;color:#333}
+  button{cursor:pointer;border:0;border-radius:999px;padding:10px 18px;font-size:14px;color:#fff;background:#b08d57;font-family:inherit}
+  button.light{background:#fff;color:#b08d57;border:1px solid #b08d57}
+  button.danger{background:#fff;color:#b3261e;border:1px solid #b3261e}
+  button:disabled{opacity:.6;cursor:default}
+  .grid{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}
+  @media(max-width:640px){.grid{grid-template-columns:1fr}}
+  .msg{font-size:14px;min-height:20px;margin-top:10px}
+  .head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+  .tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .tools input{width:200px;padding:8px 12px;font-size:14px}
+  .item{border:1px solid #eadfc9;border-radius:12px;padding:12px;margin-bottom:10px;background:#fffdf9}
+  .top{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .nm{font-weight:700;font-size:15px;word-break:break-word}
+  .meta{font-size:12px;opacity:.7}
+  .linkrow{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .linkrow input{flex:1;min-width:200px;font-size:12px;padding:8px 10px}
+  .linkrow button{padding:8px 14px}
+  .empty{font-size:14px;opacity:.7;text-align:center;padding:14px 0}
+</style></head><body>
+<h1>Generator Tautan Undangan</h1>
+
+<div id="login" class="card">
+  <label for="pw">Password admin</label>
+  <input id="pw" type="password" autocomplete="current-password">
+  <div style="margin-top:12px"><button id="enter" type="button">Masuk</button></div>
+  <div id="loginMsg" class="msg"></div>
+</div>
+
+<div id="app" style="display:none">
+  <div class="card">
+    <h2>Buat tautan baru</h2>
+    <div class="grid">
+      <div><label for="nm">Nama tamu</label><input id="nm" type="text" maxlength="60" autocomplete="off"></div>
+      <div><label for="px">Jumlah orang</label><input id="px" type="number" min="1" max="50" value="1"></div>
+      <div><label for="tp">Tipe tamu</label><select id="tp"></select></div>
+    </div>
+    <div style="margin-top:14px"><button id="add" type="button">Buat tautan</button></div>
+    <div id="addMsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="head">
+      <h2>Daftar tautan (<span id="count">0</span>)</h2>
+      <div class="tools">
+        <input id="q" type="search" placeholder="Cari nama">
+        <button id="copyAll" type="button" class="light">Salin semua</button>
+        <button id="logout" type="button" class="light">Logout</button>
+      </div>
+    </div>
+    <div id="list"></div>
+    <div id="listMsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="head"><h2>Ucapan tamu (<span id="mcount">0</span>)</h2></div>
+      <div id="mlist"></div>
+    <div id="mmsg" class="msg"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  // Alamat Worker Cloudflare (tanpa garis miring di akhir)
+  var API_BASE = "https://undangan-pernikahan-ayzar-dan-zevi.ayzar12fachru.workers.dev";
+  var TYPES = ["umum", "teman_ayzar"];
+  var pw = '';
+  var items = [];
+  var messages = [];
+  function $(i) { return document.getElementById(i); }
+
+  function api(body) {
+    body.password = pw;
+    return fetch(API_BASE + '/api/admin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d && d.ok && d.messages) messages = d.messages; return d; });
+  }
+
+  function cap(s) { s = String(s).replace(/_/g, ' '); return s.charAt(0).toUpperCase() + s.slice(1); }
+  function keyOf(s) { return String(s).toLowerCase().replace(/\s+/g, '_'); }
+  function label(t) {
+    var k = keyOf(t);
+    for (var i = 0; i < TYPES.length; i++) { if (keyOf(TYPES[i]) === k) return TYPES[i]; }
+    return cap(t);
+  }
+
+  function copyText(text, done) {
+    function fallback() {
+      var t = document.createElement('textarea');
+      t.value = text; t.style.position = 'fixed'; t.style.opacity = '0';
+      document.body.appendChild(t); t.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(t);
+      done();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else { fallback(); }
+  }
+
+  function fmtDate(t) {
+    try { return new Date(t).toLocaleString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+    catch (e) { return ''; }
+  }
+
+  TYPES.forEach(function (t) {
+    var o = document.createElement('option');
+    o.value = t; o.textContent = label(t);
+    $('tp').appendChild(o);
+  });
+
+  function renderMessages() {
+    var box = $('mlist');
+    box.textContent = '';
+    $('mcount').textContent = messages.length;
+    if (!messages.length) {
+      var e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = 'Belum ada ucapan.';
+      box.appendChild(e);
+      return;
+    }
+    messages.forEach(function (m) {
+      var row = document.createElement('div'); row.className = 'item';
+      var top = document.createElement('div'); top.className = 'top';
+      var left = document.createElement('div');
+      var nm = document.createElement('div'); nm.className = 'nm'; nm.textContent = m.n;
+      var meta = document.createElement('div'); meta.className = 'meta'; meta.textContent = fmtDate(m.t);
+      left.appendChild(nm); left.appendChild(meta);
+      var del = document.createElement('button');
+      del.type = 'button'; del.className = 'danger'; del.textContent = 'Hapus';
+      del.style.padding = '6px 14px';
+      del.addEventListener('click', function () {
+        if (!confirm('Hapus ucapan dari ' + m.n + '? Ucapan akan hilang dari halaman semua tamu.')) return;
+        api({ action: 'deletemsg', t: m.t, n: m.n }).then(function (d) {
+          if (d.ok) { $('mmsg').textContent = ''; renderMessages(); }
+          else { $('mmsg').style.color = '#b3261e'; $('mmsg').textContent = d.error || 'Gagal menghapus.'; }
+        });
+      });
+      top.appendChild(left); top.appendChild(del);
+      var txt = document.createElement('div');
+      txt.style.cssText = 'font-size:14px;margin-top:8px;white-space:pre-wrap;word-break:break-word;';
+      txt.textContent = m.m;
+      row.appendChild(top); row.appendChild(txt);
+      box.appendChild(row);
+    });
+  }
+
+  function render() {
+    renderMessages();
+    var q = $('q').value.trim().toLowerCase();
+    var box = $('list');
+    box.textContent = '';
+    var shown = items.filter(function (it) { return !q || it.name.toLowerCase().indexOf(q) !== -1; });
+    $('count').textContent = items.length;
+    if (!shown.length) {
+      var e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = items.length ? 'Tidak ada hasil.' : 'Belum ada tautan. Buat yang pertama di atas.';
+      box.appendChild(e);
+      return;
+    }
+    shown.forEach(function (it) {
+      var row = document.createElement('div'); row.className = 'item';
+
+      var top = document.createElement('div'); top.className = 'top';
+      var left = document.createElement('div');
+      var nm = document.createElement('div'); nm.className = 'nm'; nm.textContent = it.name;
+      var meta = document.createElement('div'); meta.className = 'meta';
+      meta.textContent = (it.pax ? it.pax + ' orang' : 'jumlah bebas') + '  |  ' + label(it.type) + '  |  ' + fmtDate(it.created);
+      left.appendChild(nm); left.appendChild(meta);
+      var del = document.createElement('button'); del.type = 'button'; del.className = 'danger'; del.textContent = 'Hapus';
+      del.style.padding = '6px 14px';
+      del.addEventListener('click', function () {
+        if (!confirm('Hapus ' + it.name + ' dari daftar? Tautan yang sudah dikirim tetap bisa dipakai.')) return;
+        api({ action: 'delete', id: it.id }).then(function (d) {
+          if (d.ok) { items = d.items; render(); } else { $('listMsg').textContent = d.error || 'Gagal menghapus.'; }
+        });
+      });
+      top.appendChild(left); top.appendChild(del);
+
+      var lr = document.createElement('div'); lr.className = 'linkrow';
+      var inp = document.createElement('input'); inp.readOnly = true; inp.value = it.link;
+      inp.addEventListener('focus', function () { inp.select(); });
+      var cp = document.createElement('button'); cp.type = 'button'; cp.textContent = 'Salin tautan';
+      cp.addEventListener('click', function () {
+        copyText(it.link, function () {
+          cp.textContent = 'Tersalin';
+          setTimeout(function () { cp.textContent = 'Salin tautan'; }, 1200);
+        });
+      });
+      lr.appendChild(inp); lr.appendChild(cp);
+
+      row.appendChild(top); row.appendChild(lr);
+      box.appendChild(row);
+    });
+  }
+
+  function enterApp() {
+    $('login').style.display = 'none';
+    $('app').style.display = 'block';
+    render();
+  }
+
+  function login(password, silent) {
+    pw = password;
+    $('loginMsg').textContent = silent ? '' : 'Memeriksa...';
+    api({ action: 'list' }).then(function (d) {
+      if (d.ok) {
+        items = d.items;
+        try { sessionStorage.setItem('gen_pw', password); } catch (e) {}
+        enterApp();
+      } else {
+        pw = '';
+        try { sessionStorage.removeItem('gen_pw'); } catch (e) {}
+        $('loginMsg').style.color = '#b3261e';
+        $('loginMsg').textContent = d.error || 'Gagal masuk.';
+      }
+    }).catch(function () {
+      $('loginMsg').style.color = '#b3261e';
+      $('loginMsg').textContent = 'Koneksi bermasalah.';
+    });
+  }
+
+  $('enter').addEventListener('click', function () { login($('pw').value, false); });
+  $('pw').addEventListener('keydown', function (e) { if (e.key === 'Enter') login($('pw').value, false); });
+
+  $('logout').addEventListener('click', function () {
+    try { sessionStorage.removeItem('gen_pw'); } catch (e) {}
+    pw = ''; items = [];
+    $('pw').value = '';
+    $('app').style.display = 'none';
+    $('login').style.display = 'block';
+  });
+
+  $('add').addEventListener('click', function () {
+    var name = $('nm').value.trim();
+    var msg = $('addMsg');
+    msg.style.color = '#b3261e';
+    if (!name) { msg.textContent = 'Nama tamu wajib diisi.'; return; }
+    var pax = parseInt($('px').value, 10);
+    if (!(pax >= 1 && pax <= 50)) { msg.textContent = 'Jumlah orang harus antara 1 dan 50.'; return; }
+    $('add').disabled = true;
+    msg.style.color = '#333'; msg.textContent = 'Membuat tautan...';
+    api({ action: 'add', name: name, pax: pax, type: $('tp').value }).then(function (d) {
+      $('add').disabled = false;
+      if (d.ok) {
+        items = d.items;
+        msg.style.color = '#2e7d32';
+        msg.textContent = 'Tautan untuk ' + name + ' sudah dibuat dan masuk ke daftar di bawah.';
+        $('nm').value = '';
+        $('px').value = '1';
+        render();
+        $('nm').focus();
+      } else {
+        msg.style.color = '#b3261e';
+        msg.textContent = d.error || 'Gagal membuat tautan.';
+      }
+    }).catch(function () {
+      $('add').disabled = false;
+      msg.style.color = '#b3261e';
+      msg.textContent = 'Koneksi bermasalah.';
+    });
+  });
+  $('nm').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('add').click(); });
+
+  $('q').addEventListener('input', render);
+
+  $('copyAll').addEventListener('click', function () {
+    if (!items.length) return;
+    var text = items.map(function (it) { return it.name + '\t' + it.link; }).join('\n');
+    copyText(text, function () {
+      var b = $('copyAll'); b.textContent = 'Tersalin';
+      setTimeout(function () { b.textContent = 'Salin semua'; }, 1200);
+    });
+  });
+
+  // masuk otomatis selama tab masih terbuka
+  try {
+    var saved = sessionStorage.getItem('gen_pw');
+    if (saved) login(saved, true);
+  } catch (e) {}
+})();
+</script></body></html>
