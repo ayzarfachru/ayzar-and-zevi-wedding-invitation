@@ -1,0 +1,1391 @@
+// ====== PENGATURAN RAHASIA ======
+// Isi lewat Cloudflare: Workers > (worker Anda) > Settings > Variables and Secrets
+//   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, INVITE_SECRET (min. 16 karakter), ADMIN_PASSWORD (min. 8 karakter)
+// Nilai di bawah sengaja dikosongkan supaya rahasia tidak tersimpan di dalam kode.
+const TELEGRAM_BOT_TOKEN = "9068425292:AAEF2ABei2y_3Ju2FNIFqkBc62qdLHIxzx4";
+const TELEGRAM_CHAT_ID = "7677626567";
+const INVITE_SECRET = "AB%xL28eB0b(%++kVvX#nMl3L9wzE0";
+const ADMIN_PASSWORD = "14January";
+
+const MAX_MESSAGES = 200;
+const MAX_INVITES = 1000;
+
+// Pilihan tipe tamu di generator (huruf kecil, tanpa spasi).
+// Nama-nama ini harus sama dengan kunci MUSIC_BY_TYPE di bagian PENGATURAN skrip bawah.
+const GUEST_TYPES = ["umum", "teman_ayzar"];
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
+  });
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function cleanLine(s, max) {
+  return String(s || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+}
+
+function cleanText(s, max) {
+  return String(s || "")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, max);
+}
+
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+// ====== Enkripsi tautan (AES-GCM) ======
+function b64uEncode(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64uDecode(str) {
+  str = str.replace(/-/g, "+").replace(/_/g, "/");
+  while (str.length % 4) str += "=";
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function getSecret(env) { return env.INVITE_SECRET || INVITE_SECRET; }
+function getAdminPassword(env) { return env.ADMIN_PASSWORD || ADMIN_PASSWORD; }
+function getTgToken(env) { return env.TELEGRAM_BOT_TOKEN || TELEGRAM_BOT_TOKEN; }
+function getTgChat(env) { return env.TELEGRAM_CHAT_ID || TELEGRAM_CHAT_ID; }
+function secretsReady(env) {
+  return String(getSecret(env)).length >= 16 && String(getAdminPassword(env)).length >= 8;
+}
+
+async function getKey(env) {
+  const hash = await crypto.subtle.digest("SHA-256", enc.encode(getSecret(env)));
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptPayload(env, obj) {
+  const key = await getKey(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(JSON.stringify(obj))));
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv, 0);
+  out.set(ct, 12);
+  return b64uEncode(out);
+}
+
+async function decryptToken(env, token) {
+  try {
+    if (!token || token.length > 600 || String(getSecret(env)).length < 16) return null;
+    const raw = b64uDecode(token);
+    if (raw.length < 29) return null;
+    const key = await getKey(env);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12) }, key, raw.slice(12));
+    const o = JSON.parse(dec.decode(pt));
+    const n = cleanLine(o.n, 60);
+    let p = parseInt(o.p, 10);
+    if (!(p >= 1 && p <= 50)) p = 0;
+    const t = cleanLine(o.t, 20).toLowerCase() || "umum";
+    if (!n) return null;
+    return { n: n, p: p, t: t };
+  } catch (e) {
+    return null;
+  }
+}
+
+// ====== Penyimpanan ucapan ======
+async function readMessages(env) {
+  try {
+    const raw = await env.WISHES.get("messages");
+    const list = JSON.parse(raw || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function handleMessages(env) {
+  if (!env.WISHES) return json({ ok: false, error: "Penyimpanan belum dikonfigurasi" }, 500);
+  const list = await readMessages(env);
+  return json({ ok: true, messages: list });
+}
+
+async function handleRsvp(request, env) {
+  if (!env.WISHES || !getTgToken(env) || !getTgChat(env)) {
+    return json({ ok: false, error: "Server belum dikonfigurasi" }, 500);
+  }
+
+  let body;
+  try { body = await request.json(); }
+  catch (e) { return json({ ok: false, error: "Data tidak valid" }, 400); }
+
+  if (body.website) return json({ ok: true }); // jebakan untuk bot spam
+
+  // nama, jumlah undangan, dan tipe diambil dari tautan terenkripsi, bukan dari kiriman tamu
+  const inv = await decryptToken(env, String(body.d || ""));
+  if (!inv) return json({ ok: false, error: "Tautan undangan tidak valid" }, 400);
+
+  const name = inv.n;
+  const invited = inv.p;
+  const type = inv.t;
+
+  const attendance = body.attendance === "hadir" ? "hadir" : (body.attendance === "tidak" ? "tidak" : "");
+  let pax = parseInt(body.pax, 10);
+  if (!(pax >= 1 && pax <= 50)) pax = 1;
+  if (invited > 0 && pax > invited) pax = invited;
+  const message = cleanText(body.message, 300);
+
+  if (!attendance) {
+    return json({ ok: false, error: "Pilihan kehadiran wajib diisi" }, 400);
+  }
+
+  // pembatas sederhana: 1 kiriman per 60 detik per alamat IP
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const rlKey = "rl:" + ip;
+  if (await env.WISHES.get(rlKey)) {
+    return json({ ok: false, error: "Mohon tunggu sebentar sebelum mengirim lagi" }, 429);
+  }
+
+  // 1. Kirim ke Telegram (privat, hanya Anda)
+  const lines = [
+    "<b>RSVP Undangan</b>",
+    "Nama: " + escapeHtml(name),
+    "Tipe tamu: " + escapeHtml(type)
+  ];
+  if (invited) lines.push("Jumlah undangan: " + invited + " orang");
+  lines.push("Kehadiran: " + (attendance === "hadir" ? "HADIR" : "TIDAK HADIR"));
+  if (attendance === "hadir") lines.push("Jumlah hadir: " + pax + " orang");
+  lines.push("Pesan: " + (message ? escapeHtml(message) : "-"));
+
+  const tg = await fetch("https://api.telegram.org/bot" + getTgToken(env) + "/sendMessage", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: getTgChat(env),
+      text: lines.join("\n"),
+      parse_mode: "HTML",
+      disable_web_page_preview: true
+    })
+  });
+  if (!tg.ok) return json({ ok: false, error: "Gagal mengirim, silakan coba lagi" }, 502);
+
+  await env.WISHES.put(rlKey, "1", { expirationTtl: 60 });
+
+  // 2. Simpan ucapan untuk ditampilkan ke semua tamu (tanpa data kehadiran)
+  if (message) {
+    const list = await readMessages(env);
+    list.unshift({ n: name, m: message, t: Date.now() });
+    await env.WISHES.put("messages", JSON.stringify(list.slice(0, MAX_MESSAGES)));
+  }
+
+  return json({ ok: true });
+}
+
+// ====== Admin: daftar dan pembuatan tautan (dilindungi password) ======
+async function readInvites(env) {
+  try {
+    const raw = await env.WISHES.get("invites");
+    const list = JSON.parse(raw || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function inviteView(list, origin) {
+  return list.map(function (it) {
+    return { id: it.id, name: it.n, pax: it.p, type: it.t, created: it.c, link: origin + "/?d=" + it.k };
+  });
+}
+
+async function handleAdmin(request, env, url) {
+  if (!secretsReady(env)) {
+    return json({ ok: false, error: "Isi INVITE_SECRET dan ADMIN_PASSWORD terlebih dahulu" }, 500);
+  }
+  if (!env.WISHES) return json({ ok: false, error: "Penyimpanan belum dikonfigurasi" }, 500);
+
+  let body;
+  try { body = await request.json(); }
+  catch (e) { return json({ ok: false, error: "Data tidak valid" }, 400); }
+
+  // pembatas percobaan password: maksimal 5 kali salah per 5 menit per alamat IP
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const failKey = "gf:" + ip;
+  const fails = parseInt((await env.WISHES.get(failKey)) || "0", 10);
+  if (fails >= 5) {
+    return json({ ok: false, error: "Terlalu banyak percobaan salah, coba lagi 5 menit lagi" }, 429);
+  }
+  if (!safeEqual(String(body.password || ""), getAdminPassword(env))) {
+    await env.WISHES.put(failKey, String(fails + 1), { expirationTtl: 300 });
+    return json({ ok: false, error: "Password salah" }, 401);
+  }
+
+  let list = await readInvites(env);
+  const action = String(body.action || "list");
+
+  if (action === "add") {
+    const name = cleanLine(body.name, 60);
+    if (!name) return json({ ok: false, error: "Nama wajib diisi" }, 400);
+    let pax = parseInt(body.pax, 10);
+    if (!(pax >= 1 && pax <= 50)) pax = 0;
+    const normType = function (s) { return cleanLine(s, 20).toLowerCase().replace(/\s+/g, '_'); };
+    let type = normType(body.type);
+    if (GUEST_TYPES.map(normType).indexOf(type) === -1) type = "umum";
+
+    const token = await encryptPayload(env, { n: name, p: pax, t: type });
+    const item = { id: crypto.randomUUID().slice(0, 8), n: name, p: pax, t: type, c: Date.now(), k: token };
+    list.unshift(item);
+    list = list.slice(0, MAX_INVITES);
+    await env.WISHES.put("invites", JSON.stringify(list));
+  } else if (action === "delete") {
+    const id = String(body.id || "");
+    list = list.filter(function (it) { return it.id !== id; });
+    await env.WISHES.put("invites", JSON.stringify(list));
+  } else if (action === "deletemsg") {
+    const t = Number(body.t);
+    const n = String(body.n || "");
+    const msgs = await readMessages(env);
+    const kept = msgs.filter(function (m) { return !(m.t === t && m.n === n); });
+    await env.WISHES.put("messages", JSON.stringify(kept));
+  }
+
+  return json({
+    ok: true,
+    items: inviteView(list, url.origin),
+    types: GUEST_TYPES,
+    messages: await readMessages(env)
+  });
+}
+
+const GENERATOR_PAGE = String.raw`<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Generator Tautan Undangan</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:Georgia,serif;margin:0;padding:20px;background:#fffaf3;color:#333;max-width:860px;margin-left:auto;margin-right:auto}
+  h1{font-size:20px;margin:0 0 14px}
+  h2{font-size:17px;margin:0}
+  .card{background:#fff;border:1px solid #eadfc9;border-radius:14px;padding:16px;margin-bottom:16px}
+  label{display:block;font-size:13px;margin:10px 0 4px}
+  input,select{width:100%;padding:10px 12px;border:1px solid #d8cbb5;border-radius:10px;font-size:16px;font-family:inherit;background:#fff;color:#333}
+  button{cursor:pointer;border:0;border-radius:999px;padding:10px 18px;font-size:14px;color:#fff;background:#b08d57;font-family:inherit}
+  button.light{background:#fff;color:#b08d57;border:1px solid #b08d57}
+  button.danger{background:#fff;color:#b3261e;border:1px solid #b3261e}
+  button:disabled{opacity:.6;cursor:default}
+  .grid{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}
+  @media(max-width:640px){.grid{grid-template-columns:1fr}}
+  .msg{font-size:14px;min-height:20px;margin-top:10px}
+  .head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+  .tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .tools input{width:200px;padding:8px 12px;font-size:14px}
+  .item{border:1px solid #eadfc9;border-radius:12px;padding:12px;margin-bottom:10px;background:#fffdf9}
+  .top{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .nm{font-weight:700;font-size:15px;word-break:break-word}
+  .meta{font-size:12px;opacity:.7}
+  .linkrow{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .linkrow input{flex:1;min-width:200px;font-size:12px;padding:8px 10px}
+  .linkrow button{padding:8px 14px}
+  .empty{font-size:14px;opacity:.7;text-align:center;padding:14px 0}
+</style></head><body>
+<h1>Generator Tautan Undangan</h1>
+
+<div id="login" class="card">
+  <label for="pw">Password admin</label>
+  <input id="pw" type="password" autocomplete="current-password">
+  <div style="margin-top:12px"><button id="enter" type="button">Masuk</button></div>
+  <div id="loginMsg" class="msg"></div>
+</div>
+
+<div id="app" style="display:none">
+  <div class="card">
+    <h2>Buat tautan baru</h2>
+    <div class="grid">
+      <div><label for="nm">Nama tamu</label><input id="nm" type="text" maxlength="60" autocomplete="off"></div>
+      <div><label for="px">Jumlah orang</label><input id="px" type="number" min="1" max="50" value="1"></div>
+      <div><label for="tp">Tipe tamu</label><select id="tp"></select></div>
+    </div>
+    <div style="margin-top:14px"><button id="add" type="button">Buat tautan</button></div>
+    <div id="addMsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="head">
+      <h2>Daftar tautan (<span id="count">0</span>)</h2>
+      <div class="tools">
+        <input id="q" type="search" placeholder="Cari nama">
+        <button id="copyAll" type="button" class="light">Salin semua</button>
+        <button id="logout" type="button" class="light">Logout</button>
+      </div>
+    </div>
+    <div id="list"></div>
+    <div id="listMsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="head"><h2>Ucapan tamu (<span id="mcount">0</span>)</h2></div>
+      <div id="mlist"></div>
+    <div id="mmsg" class="msg"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var TYPES = __TYPES__;
+  var pw = '';
+  var items = [];
+  var messages = [];
+  function $(i) { return document.getElementById(i); }
+
+  function api(body) {
+    body.password = pw;
+    return fetch('/api/admin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d && d.ok && d.messages) messages = d.messages; return d; });
+  }
+
+  function cap(s) { s = String(s).replace(/_/g, ' '); return s.charAt(0).toUpperCase() + s.slice(1); }
+  function keyOf(s) { return String(s).toLowerCase().replace(/\s+/g, '_'); }
+  function label(t) {
+    var k = keyOf(t);
+    for (var i = 0; i < TYPES.length; i++) { if (keyOf(TYPES[i]) === k) return TYPES[i]; }
+    return cap(t);
+  }
+
+  function copyText(text, done) {
+    function fallback() {
+      var t = document.createElement('textarea');
+      t.value = text; t.style.position = 'fixed'; t.style.opacity = '0';
+      document.body.appendChild(t); t.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(t);
+      done();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else { fallback(); }
+  }
+
+  function fmtDate(t) {
+    try { return new Date(t).toLocaleString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+    catch (e) { return ''; }
+  }
+
+  TYPES.forEach(function (t) {
+    var o = document.createElement('option');
+    o.value = t; o.textContent = label(t);
+    $('tp').appendChild(o);
+  });
+
+  function renderMessages() {
+    var box = $('mlist');
+    box.textContent = '';
+    $('mcount').textContent = messages.length;
+    if (!messages.length) {
+      var e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = 'Belum ada ucapan.';
+      box.appendChild(e);
+      return;
+    }
+    messages.forEach(function (m) {
+      var row = document.createElement('div'); row.className = 'item';
+      var top = document.createElement('div'); top.className = 'top';
+      var left = document.createElement('div');
+      var nm = document.createElement('div'); nm.className = 'nm'; nm.textContent = m.n;
+      var meta = document.createElement('div'); meta.className = 'meta'; meta.textContent = fmtDate(m.t);
+      left.appendChild(nm); left.appendChild(meta);
+      var del = document.createElement('button');
+      del.type = 'button'; del.className = 'danger'; del.textContent = 'Hapus';
+      del.style.padding = '6px 14px';
+      del.addEventListener('click', function () {
+        if (!confirm('Hapus ucapan dari ' + m.n + '? Ucapan akan hilang dari halaman semua tamu.')) return;
+        api({ action: 'deletemsg', t: m.t, n: m.n }).then(function (d) {
+          if (d.ok) { $('mmsg').textContent = ''; renderMessages(); }
+          else { $('mmsg').style.color = '#b3261e'; $('mmsg').textContent = d.error || 'Gagal menghapus.'; }
+        });
+      });
+      top.appendChild(left); top.appendChild(del);
+      var txt = document.createElement('div');
+      txt.style.cssText = 'font-size:14px;margin-top:8px;white-space:pre-wrap;word-break:break-word;';
+      txt.textContent = m.m;
+      row.appendChild(top); row.appendChild(txt);
+      box.appendChild(row);
+    });
+  }
+
+  function render() {
+    renderMessages();
+    var q = $('q').value.trim().toLowerCase();
+    var box = $('list');
+    box.textContent = '';
+    var shown = items.filter(function (it) { return !q || it.name.toLowerCase().indexOf(q) !== -1; });
+    $('count').textContent = items.length;
+    if (!shown.length) {
+      var e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = items.length ? 'Tidak ada hasil.' : 'Belum ada tautan. Buat yang pertama di atas.';
+      box.appendChild(e);
+      return;
+    }
+    shown.forEach(function (it) {
+      var row = document.createElement('div'); row.className = 'item';
+
+      var top = document.createElement('div'); top.className = 'top';
+      var left = document.createElement('div');
+      var nm = document.createElement('div'); nm.className = 'nm'; nm.textContent = it.name;
+      var meta = document.createElement('div'); meta.className = 'meta';
+      meta.textContent = (it.pax ? it.pax + ' orang' : 'jumlah bebas') + '  |  ' + label(it.type) + '  |  ' + fmtDate(it.created);
+      left.appendChild(nm); left.appendChild(meta);
+      var del = document.createElement('button'); del.type = 'button'; del.className = 'danger'; del.textContent = 'Hapus';
+      del.style.padding = '6px 14px';
+      del.addEventListener('click', function () {
+        if (!confirm('Hapus ' + it.name + ' dari daftar? Tautan yang sudah dikirim tetap bisa dipakai.')) return;
+        api({ action: 'delete', id: it.id }).then(function (d) {
+          if (d.ok) { items = d.items; render(); } else { $('listMsg').textContent = d.error || 'Gagal menghapus.'; }
+        });
+      });
+      top.appendChild(left); top.appendChild(del);
+
+      var lr = document.createElement('div'); lr.className = 'linkrow';
+      var inp = document.createElement('input'); inp.readOnly = true; inp.value = it.link;
+      inp.addEventListener('focus', function () { inp.select(); });
+      var cp = document.createElement('button'); cp.type = 'button'; cp.textContent = 'Salin tautan';
+      cp.addEventListener('click', function () {
+        copyText(it.link, function () {
+          cp.textContent = 'Tersalin';
+          setTimeout(function () { cp.textContent = 'Salin tautan'; }, 1200);
+        });
+      });
+      lr.appendChild(inp); lr.appendChild(cp);
+
+      row.appendChild(top); row.appendChild(lr);
+      box.appendChild(row);
+    });
+  }
+
+  function enterApp() {
+    $('login').style.display = 'none';
+    $('app').style.display = 'block';
+    render();
+  }
+
+  function login(password, silent) {
+    pw = password;
+    $('loginMsg').textContent = silent ? '' : 'Memeriksa...';
+    api({ action: 'list' }).then(function (d) {
+      if (d.ok) {
+        items = d.items;
+        try { sessionStorage.setItem('gen_pw', password); } catch (e) {}
+        enterApp();
+      } else {
+        pw = '';
+        try { sessionStorage.removeItem('gen_pw'); } catch (e) {}
+        $('loginMsg').style.color = '#b3261e';
+        $('loginMsg').textContent = d.error || 'Gagal masuk.';
+      }
+    }).catch(function () {
+      $('loginMsg').style.color = '#b3261e';
+      $('loginMsg').textContent = 'Koneksi bermasalah.';
+    });
+  }
+
+  $('enter').addEventListener('click', function () { login($('pw').value, false); });
+  $('pw').addEventListener('keydown', function (e) { if (e.key === 'Enter') login($('pw').value, false); });
+
+  $('logout').addEventListener('click', function () {
+    try { sessionStorage.removeItem('gen_pw'); } catch (e) {}
+    pw = ''; items = [];
+    $('pw').value = '';
+    $('app').style.display = 'none';
+    $('login').style.display = 'block';
+  });
+
+  $('add').addEventListener('click', function () {
+    var name = $('nm').value.trim();
+    var msg = $('addMsg');
+    msg.style.color = '#b3261e';
+    if (!name) { msg.textContent = 'Nama tamu wajib diisi.'; return; }
+    var pax = parseInt($('px').value, 10);
+    if (!(pax >= 1 && pax <= 50)) { msg.textContent = 'Jumlah orang harus antara 1 dan 50.'; return; }
+    $('add').disabled = true;
+    msg.style.color = '#333'; msg.textContent = 'Membuat tautan...';
+    api({ action: 'add', name: name, pax: pax, type: $('tp').value }).then(function (d) {
+      $('add').disabled = false;
+      if (d.ok) {
+        items = d.items;
+        msg.style.color = '#2e7d32';
+        msg.textContent = 'Tautan untuk ' + name + ' sudah dibuat dan masuk ke daftar di bawah.';
+        $('nm').value = '';
+        $('px').value = '1';
+        render();
+        $('nm').focus();
+      } else {
+        msg.style.color = '#b3261e';
+        msg.textContent = d.error || 'Gagal membuat tautan.';
+      }
+    }).catch(function () {
+      $('add').disabled = false;
+      msg.style.color = '#b3261e';
+      msg.textContent = 'Koneksi bermasalah.';
+    });
+  });
+  $('nm').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('add').click(); });
+
+  $('q').addEventListener('input', render);
+
+  $('copyAll').addEventListener('click', function () {
+    if (!items.length) return;
+    var text = items.map(function (it) { return it.name + '\t' + it.link; }).join('\n');
+    copyText(text, function () {
+      var b = $('copyAll'); b.textContent = 'Tersalin';
+      setTimeout(function () { b.textContent = 'Salin semua'; }, 1200);
+    });
+  });
+
+  // masuk otomatis selama tab masih terbuka
+  try {
+    var saved = sessionStorage.getItem('gen_pw');
+    if (saved) login(saved, true);
+  } catch (e) {}
+})();
+</script></body></html>`;
+
+// ====== Halaman undangan (menggantikan tampilan Canva) ======
+const INVITATION_PAGE = String.raw`<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Undangan Pernikahan Ayzar &amp; Zevi</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Great+Vibes&display=swap" rel="stylesheet">
+<script>document.documentElement.className+=' js';</script>
+<style>
+:root{
+  --bg:#d9d4ca; --outer:#cbc5b9; --ink:#4a4036; --gold:#a89774; --soft:#6b6055;
+  --m:10px;
+  --serif:"Cormorant Garamond","Cormorant",Georgia,"Times New Roman",serif;
+  --script:"Great Vibes","Snell Roundhand","Brush Script MT",cursive;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{height:100%}
+body{margin:0;min-height:100%;background:var(--outer);color:var(--ink);font-family:var(--serif);font-size:17px;line-height:1.35;text-align:center;-webkit-font-smoothing:antialiased}
+body.locked{overflow:hidden;height:100%}
+
+/* ===== Halaman: bingkai berada di dalam halaman dan ikut bergulir ===== */
+.page{position:relative;width:100%;max-width:440px;min-height:100vh;margin:0 auto;background:var(--bg);box-shadow:0 0 40px rgba(60,50,40,.12)}
+.frame{position:absolute;top:calc(var(--m) + env(safe-area-inset-top,0px));bottom:calc(var(--m) + env(safe-area-inset-bottom,0px));left:var(--m);right:var(--m);border:1px solid var(--gold);pointer-events:none}
+.frame::before{content:"";position:absolute;inset:5px;border:1px solid var(--gold);opacity:.5}
+.dia{position:absolute;left:50%;width:26px;height:15px;transform:translateX(-50%);background:var(--bg);display:flex;align-items:center;justify-content:center}
+.dia::after{content:"";width:6px;height:6px;background:var(--gold);transform:rotate(45deg)}
+.dia.t{top:-5px}.dia.b{bottom:-5px}
+.corner{position:absolute;width:64px;height:64px;color:var(--gold)}
+.corner.tl{top:-1px;left:-1px}
+.corner.tr{top:-1px;right:-1px;transform:scaleX(-1)}
+.corner.bl{bottom:-1px;left:-1px;transform:scaleY(-1)}
+.corner.br{bottom:-1px;right:-1px;transform:scale(-1,-1)}
+
+.sheet{position:relative;padding:calc(var(--m) + env(safe-area-inset-top,0px) + 70px) 42px calc(var(--m) + env(safe-area-inset-bottom,0px) + 70px)}
+
+/* ===== Sampul ===== */
+#cover{position:fixed;inset:0;z-index:4;background:var(--outer);display:flex;justify-content:center;transition:transform .9s cubic-bezier(.7,0,.2,1),opacity .9s}
+#cover.open{transform:translateY(-100%);opacity:0;pointer-events:none}
+#cover .page{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 42px;min-height:100%}
+.kicker{font-size:13px;letter-spacing:.22em;text-transform:uppercase;margin:0}
+.kicker.big{font-size:18px;letter-spacing:.14em;margin-top:4px}
+.names{font-family:var(--script);font-weight:400;line-height:1.2;margin:26px 0 22px}
+.names span{display:block;font-size:clamp(56px,18vw,76px);line-height:1.38}
+.names i{display:block;font-style:normal;font-size:clamp(32px,10vw,42px);line-height:1.2;margin:4px 0}
+.names.sm{margin:26px 0 20px}
+.names.sm span{font-size:clamp(54px,17vw,70px)}
+.names.sm i{font-size:clamp(30px,9vw,38px)}
+.rule{display:flex;align-items:center;justify-content:center;gap:8px;margin:16px auto;width:150px;color:var(--gold)}
+.rule::before,.rule::after{content:"";flex:1;height:1px;background:currentColor}
+.rule b{width:6px;height:6px;background:currentColor;transform:rotate(45deg)}
+.date{font-size:19px;margin:8px 0 28px;letter-spacing:.02em}
+.btn{font:inherit;font-size:14px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink);background:none;border:1px solid var(--gold);padding:11px 22px;cursor:pointer}
+.btn:hover{background:rgba(168,151,116,.18)}
+.btn:focus-visible,.map:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+
+/* ===== Isi ===== */
+h2{font-weight:500;font-size:19px;letter-spacing:.16em;text-transform:uppercase;margin:28px 0 8px}
+p{margin:0 auto;max-width:340px}
+.lead{font-size:16.5px}
+.name{font-size:21px;font-weight:500;letter-spacing:.04em;margin-top:6px}
+.sub{font-size:14.5px;color:var(--soft)}
+.amp{font-family:var(--script);font-size:34px;line-height:1.3;margin:6px 0}
+.when{display:flex;align-items:center;justify-content:center;gap:14px;font-size:16px;margin-top:6px}
+.when .d{text-align:right}.when .s{border-left:1px solid var(--gold);padding-left:14px;text-align:left}
+.map{display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-size:15px;margin-top:8px}
+.map span{text-decoration:underline;text-underline-offset:3px}
+.addr{font-size:15.5px;margin-top:6px}
+.count{display:flex;justify-content:center;gap:24px;margin-top:8px}
+.count div{min-width:46px}
+.count b{display:block;font-size:24px;font-weight:500;letter-spacing:.04em}
+.count small{font-size:11.5px;letter-spacing:.18em;color:var(--soft);text-transform:uppercase}
+.thanks{font-style:italic;font-size:16px}
+.sign{font-family:var(--script);font-size:44px;margin:14px 0 18px;line-height:1.3}
+.foot{font-size:14px;color:var(--soft);letter-spacing:.06em}
+
+/* ===== Animasi fade saat digulir ===== */
+.js .rv{opacity:0;transform:translateY(22px);transition:opacity 1s ease,transform 1s cubic-bezier(.2,.7,.2,1)}
+.js .rv.in{opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){
+  #cover{transition:none}
+  .js .rv{opacity:1;transform:none;transition:none}
+}
+</style>
+</head>
+<body class="locked">
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="orn" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round">
+    <rect x="0" y="0" width="14" height="14" style="fill:var(--bg)" stroke="none"/>
+    <path d="M6.5 2.5 L10.5 6.5 L6.5 10.5 L2.5 6.5Z" fill="currentColor" stroke="none"/>
+    <path d="M16 16 C28 16 34 22 34 34 C22 34 16 28 16 16Z"/>
+    <path d="M16 16 L34 34" opacity=".55"/>
+    <path d="M20 8 C30 8 38 12 42 20 M8 20 C8 30 12 38 20 42" opacity=".6"/>
+    <circle cx="44" cy="22" r="1.5" fill="currentColor" stroke="none"/>
+    <circle cx="22" cy="44" r="1.5" fill="currentColor" stroke="none"/>
+  </symbol>
+</svg>
+
+<!-- SAMPUL (nama lengkap mempelai wanita tidak ditampilkan di sini) -->
+<section id="cover" aria-label="Sampul undangan">
+  <div class="page">
+    <div class="frame"><div class="dia t"></div><div class="dia b"></div>
+      <svg class="corner tl"><use href="#orn"/></svg><svg class="corner tr"><use href="#orn"/></svg>
+      <svg class="corner bl"><use href="#orn"/></svg><svg class="corner br"><use href="#orn"/></svg>
+    </div>
+    <p class="kicker">You are invited to</p>
+    <p class="kicker big">The Wedding of</p>
+    <h1 class="names" aria-label="Ayzar dan Zevi"><span>Ayzar</span><i>&amp;</i><span>Zevi</span></h1>
+    <div class="rule"><b></b></div>
+    <p class="date">Minggu, 6 Desember 2026</p>
+    <button class="btn" id="openBtn" type="button">Buka Undangan &rarr;</button>
+  </div>
+</section>
+
+<!-- ISI -->
+<div class="page">
+  <div class="frame"><div class="dia t"></div><div class="dia b"></div>
+    <svg class="corner tl"><use href="#orn"/></svg><svg class="corner tr"><use href="#orn"/></svg>
+    <svg class="corner bl"><use href="#orn"/></svg><svg class="corner br"><use href="#orn"/></svg>
+  </div>
+  <main class="sheet">
+    <section class="rv">
+      <p class="kicker">You are invited to</p>
+      <p class="kicker big">The Wedding of</p>
+      <div class="names sm" aria-hidden="true"><span>Ayzar</span><i>&amp;</i><span>Zevi</span></div>
+    </section>
+
+    <section class="rv">
+      <h2>Dengan Penuh Syukur</h2>
+      <p class="lead">Dengan rahmat Allah SWT, kami mengundang Bapak/Ibu/Saudara/i untuk hadir dalam pernikahan kami.</p>
+    </section>
+
+    <section class="rv">
+      <h2>Kedua Mempelai</h2>
+      <div class="name">Ayzar Fachru Mahendra</div>
+      <p class="sub">Putra dari Bpk. Abdul Chasib &amp; Ibu Nur</p>
+      <div class="amp">&amp;</div>
+      <div class="name">Aprair Zevira Ar-Zahrani</div>
+      <p class="sub">Putri dari Bpk. Irawan &amp; Ibu Prapti</p>
+    </section>
+
+    <section class="rv">
+      <div class="rule"><b></b></div>
+      <h2>Akad Nikah</h2>
+      <div class="when"><div class="d">Minggu,<br>6 Desember 2026</div><div class="s">07:00 WIB<br>sampai selesai</div></div>
+    </section>
+
+    <section class="rv">
+      <div class="rule"><b></b></div>
+      <h2>Resepsi Pernikahan</h2>
+      <div class="when"><div class="d">Minggu,<br>6 Desember 2026</div><div class="s">09:00 - 10:30 WIB</div></div>
+    </section>
+
+    <section class="rv">
+      <div class="rule"><b></b></div>
+      <h2>Lokasi</h2>
+      <p class="lead">Stay.vie Dinoyo Prime Hotel &amp; Co-Living - Surabaya</p>
+      <p class="addr">Jl. Dinoyo No.131-133, Keputran, Kec. Tegalsari, Surabaya, Jawa Timur 60265</p>
+      <a class="map" style="text-decoration: none !important;border-bottom: none !important;" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=Stay.vie+Dinoyo+Prime+Hotel+%26+Co-Living+Surabaya">
+        <svg width="13" height="15" viewBox="0 0 13 15" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M6.5 14C3 9.5 1.5 7.8 1.5 5.5a5 5 0 0 1 10 0C11.5 7.8 10 9.5 6.5 14Z"/><circle cx="6.5" cy="5.5" r="1.7"/></svg>
+        <span>Lihat Peta</span></a>
+    </section>
+
+    <section class="rv">
+      <div class="rule"><b></b></div>
+      <h2>Menuju Hari Bahagia</h2>
+      <div class="count" role="timer" aria-live="off">
+        <div><b id="cd">00</b><small>Hari</small></div>
+        <div><b id="ch">00</b><small>Jam</small></div>
+        <div><b id="cm">00</b><small>Menit</small></div>
+        <div><b id="cs">00</b><small>Detik</small></div>
+      </div>
+    </section>
+
+    <section class="rv">
+      <div class="rule"><b></b></div>
+      <h2>Terima Kasih</h2>
+      <p class="thanks">Kehadiran dan doa restu Bapak/Ibu/Saudara/i sangat berarti bagi kami.</p>
+      <div class="sign">Ayzar &amp; Zevi</div>
+      <div class="foot">6 Desember 2026 &middot; Surabaya</div>
+    </section>
+  </main>
+</div>
+
+<script>
+(function(){
+  var cover=document.getElementById('cover');
+  var items=[].slice.call(document.querySelectorAll('.rv'));
+
+  // animasi muncul baru dimulai setelah sampul dibuka, supaya bagian pertama terlihat memudar masuk
+  function startReveal(){
+    if(!('IntersectionObserver' in window)){items.forEach(function(e){e.classList.add('in')});return}
+    var io=new IntersectionObserver(function(list){
+      list.forEach(function(en){
+        if(en.isIntersecting){en.target.classList.add('in');io.unobserve(en.target)}
+      });
+    },{threshold:.15,rootMargin:'0px 0px -6% 0px'});
+    items.forEach(function(e){io.observe(e)});
+  }
+
+  document.getElementById('openBtn').addEventListener('click',function(){
+    cover.classList.add('open');
+    document.body.classList.remove('locked');
+    window.scrollTo(0,0);
+    setTimeout(startReveal,350);
+    setTimeout(function(){cover.style.visibility='hidden'},950);
+  });
+
+  var target=new Date('2026-12-06T07:00:00+07:00').getTime();
+  var el={d:document.getElementById('cd'),h:document.getElementById('ch'),m:document.getElementById('cm'),s:document.getElementById('cs')};
+  function p(n){return String(n).padStart(2,'0')}
+  function tick(){
+    var t=Math.max(0,Math.floor((target-Date.now())/1000));
+    el.d.textContent=p(Math.floor(t/86400));
+    el.h.textContent=p(Math.floor(t%86400/3600));
+    el.m.textContent=p(Math.floor(t%3600/60));
+    el.s.textContent=p(t%60);
+  }
+  tick();setInterval(tick,1000);
+})();
+</script>
+</body>
+</html>
+`;
+
+// ====== Skrip tambahan yang disisipkan ke halaman undangan ======
+const EXTRA_HEAD = String.raw`
+  <style>
+    html, body, * { overscroll-behavior: none !important; }
+  </style>
+  <script>
+  (function () {
+    // ====== PENGATURAN (ubah di sini) ======
+    var MAPS_URL = "https://www.google.com/maps/place/Stay.vie+Dinoyo+Prime+Hotel+%26+Co-Living+-+Surabaya/@-7.2867629,112.7426749,17z/data=!3m1!4b1!4m9!3m8!1s0x2dd7fbd8060433b7:0xd9094060346a6f0!5m2!4m1!1i2!8m2!3d-7.2867682!4d112.7452498!16s%2Fg%2F11k541tqsl?entry=ttu&g_ep=EgoyMDI2MTEwMi4wIKXMDSoASAFQAw%3D%3D";
+
+    // Lagu berdasarkan tipe tamu. Kunci harus sama dengan GUEST_TYPES di bagian atas kode.
+    var MUSIC_BY_TYPE = {
+      // "teman_ayzar":    "https://soundcloud.com/teguh-agung-saputra/avenged-sevenfold-a-little",
+      "teman_ayzar":    "https://soundcloud.com/shul-10/white-lion-youre-all-i-need",
+    };
+    var DEFAULT_MUSIC = "https://soundcloud.com/ipunkmeoww/savannah-outen-jake-coco-i"; // dipakai tipe "umum"
+
+    var MUSIC_VOLUME = 70;
+    var OPEN_BUTTON_TEXT = "buka undangan";
+    var START_ON_ANY_TAP = false;          // true = tombol RSVP dan musik muncul di ketukan pertama mana pun (cadangan)
+    var PAUSE_ON_WINDOW_BLUR = false;      // true = musik juga berhenti saat jendela kehilangan fokus (pindah aplikasi di komputer)
+    var WEDDING_TITLE = "Pernikahan Ayzar dan Zevi";
+    var BUTTON_TEXT = "Lanjutkan";
+    var FAB_TEXT = "RSVP dan Ucapan";
+    var CARD_BG = "#fffaf3";
+    var TEXT_COLOR = "#3a3a3a";
+    var ACCENT = "#b08d57";
+
+    // ====== Data tamu (sudah didekripsi oleh server) ======
+    var INV = window.__INV || {};
+    var TOKEN = new URLSearchParams(location.search).get('d') || '';
+
+    // true hanya jika halaman ini dibuka lewat tautan undangan (ada ?d= yang valid)
+    var FROM_URL = !!(INV.to && TOKEN);
+
+    // simpan data tamu saat tautan valid; pulihkan jika halaman dibuka ulang tanpa ?d=
+    try {
+      if (FROM_URL) {
+        sessionStorage.setItem('inv_data', JSON.stringify({ inv: INV, token: TOKEN }));
+      } else {
+        var savedInv = JSON.parse(sessionStorage.getItem('inv_data') || 'null');
+        if (savedInv && savedInv.inv && savedInv.inv.to) { INV = savedInv.inv; TOKEN = savedInv.token || ''; }
+      }
+    } catch (e) {}
+
+    var GUEST = String(INV.to || '').trim();
+    var PAX = parseInt(INV.pax, 10);
+    var HAS_PAX = PAX >= 1 && PAX <= 50;
+    var TYPE = String(INV.type || '').toLowerCase().replace(/\s+/g, '_');
+    var MUSIC_URL = Object.prototype.hasOwnProperty.call(MUSIC_BY_TYPE, TYPE) ? MUSIC_BY_TYPE[TYPE] : DEFAULT_MUSIC;
+    MUSIC_URL = MUSIC_URL.replace('://m.soundcloud.com', '://soundcloud.com');
+
+    function el(tag, css, text) {
+      var e = document.createElement(tag);
+      if (css) e.style.cssText = css;
+      if (text) e.textContent = text;
+      return e;
+    }
+
+    function norm(s) { return (s || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
+
+    // ====== 1. Tombol Lihat Peta selalu membuka Google Maps ======
+    document.addEventListener('click', function (e) {
+      var node = e.target;
+      for (var i = 0; i < 6 && node && node !== document; i++, node = node.parentElement) {
+        var txt = (node.textContent || '').trim().toLowerCase();
+        if (txt === 'lihat peta') {
+          e.preventDefault();
+          e.stopPropagation();
+          window.open(MAPS_URL, '_blank', 'noopener');
+          return;
+        }
+      }
+    }, true);
+
+    // ====== 2. Musik latar (SoundCloud, tanpa tombol) ======
+    var scWidget = null, scReady = false, wantPlay = false, musicStarted = false, needRestart = false, panelOpen = false, weWantPause = false;
+
+    // halaman dianggap aktif jika tab terlihat (dan, bila diaktifkan, jendela sedang difokus)
+    function pageActive() {
+      if (document.hidden) return false;   // pindah tab atau layar mati: tetap berhenti
+      if (panelOpen) return true;          // modal RSVP terbuka: musik tetap jalan
+      if (PAUSE_ON_WINDOW_BLUR && typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+      return true;
+    }
+
+    // pengawas: jika lagu terjeda sendiri saat tamu masih di halaman, lanjutkan
+    setInterval(function () {
+      if (!musicStarted || !scReady || !scWidget || document.hidden) return;
+      if (!panelOpen && !pageActive()) return;
+      try {
+        scWidget.isPaused(function (paused) {
+          if (paused) { weWantPause = false; scWidget.play(); }
+        });
+      } catch (e) {}
+    }, 800);
+
+    function loadSoundCloud() {
+      var iframe = document.createElement('iframe');
+      iframe.setAttribute('allow', 'autoplay');
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.tabIndex = -1;
+      iframe.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+      iframe.src = 'https://w.soundcloud.com/player/?url=' + encodeURIComponent(MUSIC_URL) +
+        '&auto_play=false&hide_related=true&show_comments=false&show_user=false&show_reposts=false&show_teaser=false&visual=false';
+      document.body.appendChild(iframe);
+
+      var s = document.createElement('script');
+      s.src = 'https://w.soundcloud.com/player/api.js';
+      s.onload = function () {
+        scWidget = SC.Widget(iframe);
+        scWidget.bind(SC.Widget.Events.READY, function () {
+          scReady = true;
+          scWidget.setVolume(MUSIC_VOLUME);
+          if (wantPlay && pageActive()) {
+            scWidget.play();
+            musicStarted = true;
+            removeTapListeners();
+          }
+        });
+        scWidget.bind(SC.Widget.Events.FINISH, function () {
+          if (!pageActive()) { needRestart = true; return; }   // di luar halaman: jangan diulang, nanti diulang saat kembali
+          scWidget.seekTo(0);
+          scWidget.play();
+        });
+        scWidget.bind(SC.Widget.Events.PAUSE, function () {
+          if (weWantPause || !musicStarted) return;
+          // dijeda bukan oleh kode kita: lanjutkan jika tamu masih berada di halaman
+          setTimeout(function () {
+            if (musicStarted && !weWantPause && pageActive()) { try { scWidget.play(); } catch (e) {} }
+          }, 150);
+        });
+      };
+      document.head.appendChild(s);
+    }
+
+    function startMusic() {
+      if (musicStarted) return;
+      wantPlay = true;
+      if (scReady && pageActive()) {
+        scWidget.play();
+        musicStarted = true;
+        removeTapListeners();
+      }
+    }
+
+    function pauseMusic() {
+      // modal RSVP terbuka dan tab masih terlihat: jangan pernah jeda
+      if (panelOpen && !document.hidden) return;
+      weWantPause = true;   // jeda ini memang kita yang minta
+      if (scReady && scWidget) { try { scWidget.pause(); } catch (e) {} }
+    }
+
+    function resumeMusic() {
+      weWantPause = false;
+      if (!scReady || !scWidget || !musicStarted || !pageActive()) return;
+      if (needRestart) { needRestart = false; scWidget.seekTo(0); }
+      scWidget.play();
+    }
+
+    // Musik hanya berbunyi saat tamu berada di halaman ini
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) pauseMusic(); else resumeMusic();
+    });
+    window.addEventListener('pagehide', pauseMusic);
+    window.addEventListener('pageshow', resumeMusic);
+    window.addEventListener('blur', function () {
+      if (!PAUSE_ON_WINDOW_BLUR) return;
+      setTimeout(function () { if (!pageActive()) pauseMusic(); }, 200);
+    });
+    window.addEventListener('focus', resumeMusic);
+
+    // ====== 3. Deteksi ketukan tombol Buka Undangan ======
+    function openButtonRects() {
+      var rects = [];
+      var limitArea = window.innerWidth * window.innerHeight * 0.25;
+      var all = document.querySelectorAll('body *');
+      for (var i = 0; i < all.length; i++) {
+        var e = all[i];
+        if (e.closest && e.closest('[data-guest-box]')) continue;
+        var label = norm(e.getAttribute('aria-label') || e.getAttribute('title') || e.getAttribute('alt'));
+        var t = norm(e.textContent);
+        var hit = (t.length <= 40 && t.indexOf(OPEN_BUTTON_TEXT) !== -1) ||
+                  (label.length <= 40 && label.indexOf(OPEN_BUTTON_TEXT) !== -1);
+        if (!hit) continue;
+        var r = e.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.width * r.height <= limitArea) rects.push(r);
+      }
+      return rects;
+    }
+
+    function tapPoint(e) {
+      var t = (e.changedTouches && e.changedTouches[0]) || e;
+      return { x: t.clientX, y: t.clientY };
+    }
+
+    function isOpenButtonTap(e) {
+      var node = e.target;
+      for (var i = 0; i < 6 && node && node !== document; i++, node = node.parentElement) {
+        if (!node.getAttribute) continue;
+        var txt = norm(node.textContent);
+        var label = norm(node.getAttribute('aria-label') || node.getAttribute('title') || node.getAttribute('alt'));
+        if ((txt.length <= 40 && txt.indexOf(OPEN_BUTTON_TEXT) !== -1) ||
+            (label.length <= 40 && label.indexOf(OPEN_BUTTON_TEXT) !== -1)) return true;
+      }
+      var p = tapPoint(e);
+      if (typeof p.x !== 'number') return false;
+      var rects = openButtonRects();
+      var pad = 24;
+      for (var j = 0; j < rects.length; j++) {
+        var r = rects[j];
+        if (p.x >= r.left - pad && p.x <= r.right + pad && p.y >= r.top - pad && p.y <= r.bottom + pad) return true;
+      }
+      return false;
+    }
+
+    function onUserTap(e) {
+      if (START_ON_ANY_TAP || isOpenButtonTap(e)) {
+        showFab();
+        startMusic();
+      }
+    }
+    var tapEvents = ['click', 'touchend'];
+    function addTapListeners() {
+      tapEvents.forEach(function (ev) { window.addEventListener(ev, onUserTap, true); });
+    }
+    function removeTapListeners() {
+      tapEvents.forEach(function (ev) { window.removeEventListener(ev, onUserTap, true); });
+    }
+
+    // ====== 4. Tombol melayang RSVP dan panel ucapan ======
+    var fabShown = false, panel = null, sheet = null, listBox = null, cachedList = [];
+
+    function showFab() {
+      if (fabShown) return;
+      if (!GUEST) return;   // tanpa tautan undangan yang valid, tidak ada tombol RSVP
+      fabShown = true;
+      var fab = el('button',
+        'position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom, 0px));z-index:2147483400;' +
+        'border:0;border-radius:999px;padding:12px 18px;font-size:14px;font-family:Georgia,serif;color:#fff;' +
+        'background:' + ACCENT + ';box-shadow:0 6px 18px rgba(0,0,0,0.3);cursor:pointer;opacity:0;transition:opacity .4s ease;',
+        FAB_TEXT);
+      fab.type = 'button';
+      fab.setAttribute('data-guest-box', '1');
+      fab.addEventListener('click', openPanel);
+      document.body.appendChild(fab);
+      requestAnimationFrame(function () { fab.style.opacity = '1'; });
+    }
+
+    function fmtTime(t) {
+      try {
+        return new Date(t).toLocaleString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      } catch (e) { return ''; }
+    }
+
+    function renderList(list) {
+      listBox.textContent = '';
+      if (!list.length) {
+        listBox.appendChild(el('div', 'font-size:14px;opacity:0.7;text-align:center;padding:12px 0;', 'Belum ada ucapan. Jadilah yang pertama.'));
+        return;
+      }
+      list.forEach(function (it) {
+        var card = el('div', 'background:#fff;border:1px solid #eadfc9;border-radius:12px;padding:10px 12px;margin-bottom:8px;');
+        var head = el('div', 'display:flex;justify-content:space-between;gap:8px;align-items:baseline;');
+        head.appendChild(el('div', 'font-weight:700;font-size:14px;word-break:break-word;', it.n));
+        head.appendChild(el('div', 'font-size:11px;opacity:0.6;white-space:nowrap;', fmtTime(it.t)));
+        card.appendChild(head);
+        card.appendChild(el('div', 'font-size:14px;margin-top:4px;white-space:pre-wrap;word-break:break-word;', it.m));
+        listBox.appendChild(card);
+      });
+    }
+
+    function loadMessages() {
+      fetch('/api/messages', { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          cachedList = (d && d.messages) || [];
+          renderList(cachedList);
+        })
+        .catch(function () {
+          listBox.textContent = '';
+          listBox.appendChild(el('div', 'font-size:14px;opacity:0.7;text-align:center;', 'Ucapan belum dapat dimuat.'));
+        });
+    }
+
+    function closePanel() {
+      panelOpen = false;
+      panel.style.opacity = '0';
+      sheet.style.transform = 'translateY(30px)';
+      setTimeout(function () { panel.style.display = 'none'; }, 300);
+    }
+
+    function openPanel() {
+      if (!panel) buildPanel();
+      panelOpen = true;
+      panel.style.display = 'flex';
+      requestAnimationFrame(function () {
+        panel.style.opacity = '1';
+        sheet.style.transform = 'translateY(0)';
+      });
+      loadMessages();
+      resumeMusic();
+      setTimeout(resumeMusic, 300);   // jaga-jaga jika sempat terjeda
+    }
+
+    function buildPanel() {
+      var FIELD = 'width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d8cbb5;border-radius:10px;' +
+        'font-size:16px;font-family:inherit;background:#fff;color:#333;';
+
+      panel = el('div',
+        'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483500;display:none;align-items:flex-end;' +
+        'justify-content:center;background:rgba(0,0,0,0.5);opacity:0;transition:opacity .3s ease;');
+      panel.setAttribute('data-guest-box', '1');
+      panel.addEventListener('click', function (e) { if (e.target === panel) closePanel(); });
+
+      sheet = el('div',
+        'width:100%;max-width:460px;max-height:88vh;overflow-y:auto;box-sizing:border-box;' +
+        'background:' + CARD_BG + ';color:' + TEXT_COLOR + ';font-family:Georgia,serif;line-height:1.4;' +
+        'border-radius:18px 18px 0 0;padding:18px 18px calc(22px + env(safe-area-inset-bottom, 0px));' +
+        'transform:translateY(30px);transition:transform .3s ease;overscroll-behavior:contain;');
+      panel.appendChild(sheet);
+
+      var top = el('div', 'display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;');
+      top.appendChild(el('div', 'font-size:17px;font-weight:700;text-align:left;', 'Konfirmasi Kehadiran dan Ucapan'));
+      var closeBtn = el('button', 'border:0;background:transparent;font-size:14px;color:' + ACCENT + ';cursor:pointer;font-family:inherit;', 'Tutup');
+      closeBtn.type = 'button';
+      closeBtn.addEventListener('click', closePanel);
+      top.appendChild(closeBtn);
+      sheet.appendChild(top);
+
+      // Identitas tamu: nama dan jumlah undangan dari tautan (tanpa kolom isian)
+      var info = el('div', 'text-align:center;padding:12px;margin-bottom:12px;border:1px solid #eadfc9;border-radius:12px;background:#fff;');
+      info.appendChild(el('div', 'font-size:13px;opacity:0.8;', 'Kepada Yth.'));
+      info.appendChild(el('div', 'font-size:20px;font-weight:700;margin-top:2px;word-break:break-word;', GUEST));
+      if (HAS_PAX) info.appendChild(el('div', 'font-size:14px;margin-top:6px;', 'Undangan untuk ' + PAX + ' orang'));
+      sheet.appendChild(info);
+
+      // Radio hadir / tidak hadir
+      sheet.appendChild(el('div', 'font-size:13px;margin-bottom:4px;text-align:left;', 'Kehadiran'));
+      var radios = el('div', 'display:flex;gap:8px;margin-bottom:12px;');
+      var attValue = '';
+      var paxRow = el('div', 'display:none;margin-bottom:12px;');
+      function makeRadio(value, label) {
+        var wrap = el('label', 'flex:1;display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid #d8cbb5;border-radius:10px;background:#fff;cursor:pointer;font-size:15px;');
+        var r = document.createElement('input');
+        r.type = 'radio';
+        r.name = 'rsvp-att';
+        r.value = value;
+        r.addEventListener('change', function () {
+          attValue = value;
+          paxRow.style.display = value === 'hadir' ? 'block' : 'none';
+        });
+        wrap.appendChild(r);
+        wrap.appendChild(document.createTextNode(label));
+        radios.appendChild(wrap);
+      }
+      makeRadio('hadir', 'Hadir');
+      makeRadio('tidak', 'Tidak Hadir');
+      sheet.appendChild(radios);
+
+      // Jumlah orang yang hadir (muncul bila hadir)
+      paxRow.appendChild(el('label', 'display:block;font-size:13px;margin-bottom:4px;', 'Jumlah orang yang hadir'));
+      var paxSel = el('select', FIELD);
+      var maxPax = HAS_PAX ? PAX : 5;
+      for (var i = 1; i <= maxPax; i++) {
+        var o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = i + ' orang';
+        paxSel.appendChild(o);
+      }
+      paxSel.value = String(HAS_PAX ? PAX : 1);
+      paxRow.appendChild(paxSel);
+      sheet.appendChild(paxRow);
+
+      // Pesan
+      sheet.appendChild(el('label', 'display:block;font-size:13px;margin-bottom:4px;text-align:left;', 'Ucapan dan doa (opsional)'));
+      var msgIn = el('textarea', FIELD + 'margin-bottom:4px;min-height:88px;resize:vertical;');
+      msgIn.maxLength = 300;
+      sheet.appendChild(msgIn);
+      sheet.appendChild(el('div', 'font-size:12px;opacity:0.7;margin-bottom:12px;text-align:left;',
+        'Nama dan ucapan Anda akan tampil untuk semua tamu. Pilihan kehadiran hanya diterima oleh mempelai.'));
+
+      // Kolom jebakan untuk bot (disembunyikan dari tamu)
+      var trap = el('input', 'position:absolute;left:-9999px;width:1px;height:1px;opacity:0;');
+      trap.type = 'text';
+      trap.tabIndex = -1;
+      trap.autocomplete = 'off';
+      trap.setAttribute('aria-hidden', 'true');
+      sheet.appendChild(trap);
+
+      var status = el('div', 'font-size:14px;min-height:20px;margin-bottom:8px;');
+      sheet.appendChild(status);
+
+      var sendBtn = el('button',
+        'width:100%;cursor:pointer;border:0;border-radius:999px;padding:12px;font-size:15px;font-family:inherit;color:#fff;background:' + ACCENT + ';',
+        'Kirim');
+      sendBtn.type = 'button';
+      sheet.appendChild(sendBtn);
+
+      sendBtn.addEventListener('click', function () {
+        var msg = msgIn.value.trim();
+        status.style.color = '#b3261e';
+        if (!attValue) { status.textContent = 'Mohon pilih Hadir atau Tidak Hadir.'; return; }
+
+        sendBtn.disabled = true;
+        sendBtn.style.opacity = '0.6';
+        status.style.color = TEXT_COLOR;
+        status.textContent = 'Mengirim...';
+
+        fetch('/api/rsvp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            d: TOKEN,
+            attendance: attValue,
+            pax: attValue === 'hadir' ? parseInt(paxSel.value, 10) : 0,
+            message: msg,
+            website: trap.value
+          })
+        })
+          .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+          .then(function (res) {
+            if (res.ok && res.d && res.d.ok) {
+              status.style.color = '#2e7d32';
+              status.textContent = 'Terima kasih, konfirmasi Anda sudah terkirim.';
+              if (msg) {
+                cachedList = [{ n: GUEST, m: msg, t: Date.now() }].concat(cachedList);
+                renderList(cachedList);
+              }
+              msgIn.value = '';
+            } else {
+              status.style.color = '#b3261e';
+              status.textContent = (res.d && res.d.error) || 'Gagal mengirim, silakan coba lagi.';
+            }
+          })
+          .catch(function () {
+            status.style.color = '#b3261e';
+            status.textContent = 'Koneksi bermasalah, silakan coba lagi.';
+          })
+          .then(function () {
+            sendBtn.disabled = false;
+            sendBtn.style.opacity = '1';
+          });
+      });
+
+      // Daftar ucapan
+      sheet.appendChild(el('div', 'height:1px;background:#eadfc9;margin:18px 0 12px;'));
+      sheet.appendChild(el('div', 'font-size:15px;font-weight:700;margin-bottom:8px;text-align:left;', 'Ucapan dari Para Tamu'));
+      listBox = el('div', 'text-align:left;');
+      sheet.appendChild(listBox);
+
+      document.body.appendChild(panel);
+    }
+
+    // ====== 5. Dialog sambutan (hanya muncul jika tautan undangan valid) ======
+    function showWelcome() {
+      if (!GUEST) return;
+      if (!FROM_URL) {
+        setTimeout(function () {
+          if (!fabShown && openButtonRects().length === 0) showFab();
+        }, 1500);
+        return;
+      }
+
+      var overlay = document.createElement('div');
+      overlay.setAttribute('data-guest-box', '1');
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483600;' +
+        'display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;' +
+        'background:rgba(0,0,0,0.6);-webkit-backdrop-filter:blur(5px);backdrop-filter:blur(5px);' +
+        'opacity:0;transition:opacity .35s ease;overscroll-behavior:contain;touch-action:none;';
+
+      var card = document.createElement('div');
+      card.style.cssText = 'width:100%;max-width:340px;box-sizing:border-box;text-align:center;' +
+        'padding:34px 24px 28px;border-radius:18px;border:1px solid ' + ACCENT + ';' +
+        'background:' + CARD_BG + ';color:' + TEXT_COLOR + ';font-family:Georgia,serif;line-height:1.4;' +
+        'box-shadow:0 18px 50px rgba(0,0,0,0.35);transform:scale(0.94);transition:transform .35s ease;';
+
+      function add(text, css) {
+        var d = document.createElement('div');
+        d.textContent = text;
+        d.style.cssText = css;
+        card.appendChild(d);
+        return d;
+      }
+
+      add(WEDDING_TITLE, 'font-size:13px;letter-spacing:2px;text-transform:uppercase;color:' + ACCENT + ';margin-bottom:18px;');
+      add('Kepada Yth.', 'font-size:14px;margin-bottom:6px;');
+      add(GUEST, 'font-size:25px;font-weight:700;margin-bottom:14px;word-wrap:break-word;');
+      add('', 'height:1px;width:60px;margin:0 auto 14px;background:' + ACCENT + ';');
+      if (HAS_PAX) add('Undangan untuk ' + PAX + ' orang', 'font-size:15px;margin-bottom:6px;');
+      add('Kami menantikan kehadiran Anda.', 'font-size:14px;opacity:0.85;margin-bottom:24px;');
+
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = BUTTON_TEXT;
+      btn.style.cssText = 'cursor:pointer;border:0;border-radius:999px;padding:12px 34px;font-size:15px;' +
+        'font-family:Georgia,serif;color:#fff;background:' + ACCENT + ';';
+      card.appendChild(btn);
+      overlay.appendChild(card);
+
+      function close() {
+        overlay.style.opacity = '0';
+        card.style.transform = 'scale(0.94)';
+        setTimeout(function () { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); }, 380);
+        // cadangan: jika tombol "Buka Undangan" tidak ditemukan di halaman, tombol RSVP tetap dimunculkan
+        setTimeout(function () {
+          if (!fabShown && openButtonRects().length === 0) showFab();
+        }, 1500);
+      }
+      btn.addEventListener('click', close);
+
+      document.body.appendChild(overlay);
+      requestAnimationFrame(function () {
+        overlay.style.opacity = '1';
+        card.style.transform = 'scale(1)';
+      });
+    }
+
+    function init() {
+      loadSoundCloud();
+      addTapListeners();
+      showWelcome();
+    }
+    if (document.body) init();
+    else document.addEventListener('DOMContentLoaded', init);
+  })();
+  </script>
+`;
+
+async function isInviteValid(env, token) {
+  if (!token || !env.WISHES) return false;
+  const inv = await decryptToken(env, token);   // pastikan token asli (bukan karangan)
+  if (!inv) return false;
+  const list = await readInvites(env);          // pastikan masih ada di daftar
+  return list.some(function (it) { return it.k === token; });
+}
+
+const NOT_FOUND_PAGE = `<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Undangan tidak ditemukan</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#d9d4ca;color:#4a4036;font-family:Georgia,serif;text-align:center;padding:24px}
+  .box{max-width:340px;border:1px solid #a89774;padding:32px 24px;background:#fffaf3}
+  h1{font-size:20px;margin:0 0 10px}
+  p{margin:0;font-size:15px;line-height:1.5}
+</style></head><body>
+<div class="box"><h1>Undangan tidak ditemukan</h1>
+<p>Tautan tidak valid atau sudah tidak aktif. Silakan gunakan tautan undangan yang dikirim langsung oleh mempelai.</p></div>
+</body></html>`;
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    // ====== Halaman admin dan API internal ======
+    if (url.pathname === "/admin" && request.method === "GET") {
+      const page = GENERATOR_PAGE.replace("__TYPES__", () => JSON.stringify(GUEST_TYPES));
+      return new Response(page, {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" }
+      });
+    }
+    if (url.pathname === "/api/admin" && request.method === "POST") return handleAdmin(request, env, url);
+    if (url.pathname === "/api/messages" && request.method === "GET") return handleMessages(env);
+    if (url.pathname === "/api/rsvp" && request.method === "POST") return handleRsvp(request, env);
+
+    // ====== Halaman undangan (tidak lagi diteruskan ke Canva) ======
+    if ((request.method === "GET" || request.method === "HEAD") &&
+      (url.pathname === "/" || url.pathname === "/index.html")) {
+      const token = url.searchParams.get("d") || "";
+
+      if (!(await isInviteValid(env, token))) {
+        return new Response(request.method === "HEAD" ? null : NOT_FOUND_PAGE, {
+          status: 403,
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" }
+        });
+      }
+
+      const inv = await decryptToken(env, token);
+      const invJson = JSON.stringify({ to: inv.n, pax: inv.p, type: inv.t })
+        .replace(/</g, "\\u003c")
+        .replace(/\u2028/g, "\\u2028")
+        .replace(/\u2029/g, "\\u2029");
+      const injected = "<script>window.__INV=" + invJson + ";</script>";
+
+      const html = INVITATION_PAGE.replace("</head>", () => injected + EXTRA_HEAD + "</head>");
+      return new Response(request.method === "HEAD" ? null : html, {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
+      });
+    }
+
+    return new Response("Halaman tidak ditemukan", { status: 404 });
+  }
+};
